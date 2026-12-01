@@ -3,28 +3,48 @@ import json
 from meshcore import MeshCore, EventType
 
 CHANNEL_IDX = 1
+GUARD_INTERVAL_S = 10.0
+SLOT_DURATION_S = 2.0
+
+POINT_ID = "001"
+POINT_NUM = int(POINT_ID)
+
+def slot_delay():
+    return GUARD_INTERVAL_S + (POINT_NUM - 1) * SLOT_DURATION_S
 
 async def main():
     mc = await MeshCore.create_serial("/dev/ttyUSB1", 115200)
     await mc.commands.get_contacts()
 
+    last_version = -1
+
     async def on_msg(event):
+        nonlocal last_version
         payload = event.payload
         raw = payload.get("text", "")
         try:
             data = json.loads(raw)
-        except ValueError:
+            version = data["v"]
+            text = data["msg"]
+        except (ValueError, KeyError, TypeError):
             return
-        version = data["v"]
-        text = data["msg"]
-        print(f"[IP] Got v{version}: {text}")
+
+        if version <= last_version:
+            return
+        last_version = version
+
+        print(f"[IP-{POINT_ID}] Waiting {slot_delay()}s before displaying...")
+        await asyncio.sleep(slot_delay())
+        print(f"[IP-{POINT_ID}] DISPLAY v{version}: {text}")
 
         dest = mc.get_contact_by_name("MGMT-MAIN")
-        await mc.commands.send_msg(dest, json.dumps({"v": version, "s": "ok"}))
+        if dest is None:
+            print("[IP] MGMT not found")
+            return
+        await mc.commands.send_msg(dest, json.dumps({"id": POINT_ID, "v": version, "s": "ok"}))
 
     mc.subscribe(EventType.CHANNEL_MSG_RECV, on_msg)
     await mc.start_auto_message_fetching()
-
     while True:
         await asyncio.sleep(3600)
 
