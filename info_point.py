@@ -1,5 +1,6 @@
 import asyncio
 import json
+import time
 from meshcore import MeshCore, EventType
 
 CHANNEL_IDX = 1
@@ -18,6 +19,14 @@ async def main():
 
     last_version = -1
 
+    async def send_ack(version):
+        await asyncio.sleep(slot_delay())
+        dest = mc.get_contact_by_name("MGMT-MAIN")
+        if dest is None:
+            return
+        await mc.commands.send_msg(dest, json.dumps({"id": POINT_ID, "v": version, "s": "ok"}))
+        print(f"[IP-{POINT_ID}] ACK v{version}")
+
     async def on_msg(event):
         nonlocal last_version
         payload = event.payload
@@ -33,15 +42,9 @@ async def main():
             return
         last_version = version
 
-        print(f"[IP-{POINT_ID}] Waiting {slot_delay()}s before displaying...")
-        await asyncio.sleep(slot_delay())
         print(f"[IP-{POINT_ID}] DISPLAY v{version}: {text}")
 
-        dest = mc.get_contact_by_name("MGMT-MAIN")
-        if dest is None:
-            print("[IP] MGMT not found")
-            return
-        await mc.commands.send_msg(dest, json.dumps({"id": POINT_ID, "v": version, "s": "ok"}))
+        asyncio.create_task(send_ack(version))
 
     mc.subscribe(EventType.CHANNEL_MSG_RECV, on_msg)
     await mc.start_auto_message_fetching()
