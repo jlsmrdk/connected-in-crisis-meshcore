@@ -1,22 +1,43 @@
 import asyncio
 import json
 import time
+from dataclasses import dataclass, field
+from pathlib import Path
 from meshcore import MeshCore, EventType
 
 GUARD_INTERVAL_S = 10.0
 SLOT_DURATION_S = 2.0
+MESH_JITTER_MARGIN_S = 12.0
+
+@dataclass
+class PointRecord:
+    point_id: str
+    public_key: str
+    pubkey_prefix: str
+
+@dataclass
+class Tracker:
+    version: int
+    published_at: float
+    states: dict = field(default_factory=dict)
+    timestamps: dict = field(default_factory=dict)
+    all_acked: asyncio.Event = field(default_factory=asyncio.Event)
 
 class Dashboard:
-    def __init__(self, serial_port, point_ids, channel_idx):
+    def __init__(self, serial_port, registry_file="nodes_registry.json"):
         self.serial_port = serial_port
-        self.point_ids = point_ids
-        self.channel_idx = channel_idx
+        reg = json.loads(Path(registry_file).read_text())
+        self.channel_idx = reg["channel_idx"]
+        self.points = {
+            pid: PointRecord(pid, info["public_key"], info["pubkey_prefix"])
+            for pid, info in reg["points"].items()
+        }
+        self.history = {}
         self.mc = None
-        self.acked = {}
 
     def response_window(self):
-        max_idx = len(self.point_ids)
-        return GUARD_INTERVAL_S + (max_idx - 1) * SLOT_DURATION_S
+        max_n = max(int(pid) for pid in self.points)
+        return GUARD_INTERVAL_S + (max_n - 1) * SLOT_DURATION_S + MESH_JITTER_MARGIN_S
 
     async def start(self):
         self.mc = await MeshCore.create_serial(self.serial_port, 115200)
@@ -26,6 +47,7 @@ class Dashboard:
 
     async def _on_ack(self, event):
         payload = event.payload
+        prefix = payload.get("pubkey_prefix", "")
         try:
             data = json.loads(payload.get("text", ""))
             pid = str(data["id"])
@@ -33,20 +55,40 @@ class Dashboard:
         except (ValueError, KeyError, TypeError):
             return
 
-        self.acked.setdefault(version, set()).add(pid)
-        print(f"[MGMT] ACK IP-{pid} v{version}")
+        if pid not in self.points:
+            return
+        if not self.points[pid].public_key.startswith(prefix):
+            return
+
+        tr = self.history.get(version)
+        if not tr:
+            return
+        tr.states[pid] = "stored_and_displayed"
+        tr.timestamps[pid] = time.monotonic() - tr.published_at
+        print(f"[MGMT] ACK IP-{pid} v{version} at +{tr.timestamps[pid]:.1f}s")
+
+        if len(tr.states) == len(self.points):
+            tr.all_acked.set()
 
     async def publish(self, version, text):
+        tr = Tracker(
+            version=version,
+            published_at=time.monotonic(),
+            states={pid: "unknown" for pid in self.points},
+        )
+        self.history[version] = tr
         payload = json.dumps({"v": version, "msg": text}, separators=(",", ":"))
         await self.mc.commands.send_chan_msg(self.channel_idx, payload)
-        print(f"[MGMT] Sent v{version}; waiting {self.response_window()}s")
-        await asyncio.sleep(self.response_window())
-        got = self.acked.get(version, set())
-        print(f"[MGMT] {len(got)}/{len(self.point_ids)} ACKed: {sorted(got)}")
+        window = self.response_window()
+        try:
+            await asyncio.wait_for(tr.all_acked.wait(), timeout=window)
+            print("[MGMT] All ACKed")
+        except asyncio.TimeoutError:
+            print("[MGMT] Window expired")
+        self.print_dashboard(version)
 
-if __name__ == "__main__":
-    async def main():
-        d = Dashboard("/dev/ttyUSB0", ["001", "002", "003"], 1)
-        await d.start()
-        await d.publish(101, "Severe flood warning")
-    asyncio.run(main())
+    def print_dashboard(self, version):
+        tr = self.history[version]
+        for pid, state in tr.states.items():
+            off = f"+{tr.timestamps[pid]:.1f}s" if pid in tr.timestamps else "---"
+            print(f"IP-{pid}: {state} {off}")
