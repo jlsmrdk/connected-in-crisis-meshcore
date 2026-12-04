@@ -18,9 +18,13 @@ async def main():
     await mc.commands.get_contacts()
 
     last_version = -1
+    pending_ack = None
 
-    async def send_ack(version):
-        await asyncio.sleep(slot_delay())
+    async def send_ack(version, t0):
+        target = slot_delay()
+        elapsed = time.monotonic() - t0
+        remaining = target - elapsed
+        await asyncio.sleep(remaining)
         dest = mc.get_contact_by_name("MGMT-MAIN")
         if dest is None:
             return
@@ -28,8 +32,13 @@ async def main():
         print(f"[IP-{POINT_ID}] ACK v{version}")
 
     async def on_msg(event):
-        nonlocal last_version
+        nonlocal last_version, pending_ack
+        t0 = time.monotonic()
         payload = event.payload
+
+        if payload.get("channel") != CHANNEL_IDX:
+            return
+
         raw = payload.get("text", "")
         try:
             data = json.loads(raw)
@@ -44,7 +53,9 @@ async def main():
 
         print(f"[IP-{POINT_ID}] DISPLAY v{version}: {text}")
 
-        asyncio.create_task(send_ack(version))
+        if pending_ack and not pending_ack.done():
+            pending_ack.cancel()
+        pending_ack = asyncio.create_task(send_ack(version, t0))
 
     mc.subscribe(EventType.CHANNEL_MSG_RECV, on_msg)
     await mc.start_auto_message_fetching()
